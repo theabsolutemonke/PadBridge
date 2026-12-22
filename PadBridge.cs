@@ -354,6 +354,8 @@ namespace PadBridge
         public HashSet<string> Invert = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public double Deadzone = 0.06;
         public bool SwapSticks, SwapTriggers;
+        public double FullTilt = 0.90;                // stick counts as fully pushed from here
+        public Dictionary<int, double[]> Cal = new Dictionary<int, double[]>();   // axis -> min, center, max
 
         public Profile()
         {
@@ -472,6 +474,16 @@ namespace PadBridge
                             p.TrigSet = true;
                             if (parts.Length >= 2) { p.LT = AxisId(parts[0]); p.RT = AxisId(parts[1]); } else { p.LT = -1; p.RT = -1; }
                             break;
+                        case "fulltilt": p.FullTilt = Math.Max(0.6, Math.Min(1.0, double.Parse(v, CultureInfo.InvariantCulture))); break;
+                        case "calibration":
+                            p.Cal.Clear();
+                            foreach (string s in v.Split('|'))
+                            {
+                                string[] c = s.Split(':');
+                                if (c.Length == 4) p.Cal[AxisId(c[0])] = new double[] {
+                                    double.Parse(c[1], CultureInfo.InvariantCulture), double.Parse(c[2], CultureInfo.InvariantCulture), double.Parse(c[3], CultureInfo.InvariantCulture) };
+                            }
+                            break;
                         case "swapsticks": p.SwapSticks = v == "1"; break;
                         case "swaptriggers": p.SwapTriggers = v == "1"; break;
                         case "invert":
@@ -489,7 +501,7 @@ namespace PadBridge
         {
             Load(); // creates the file if missing
             List<string> managed = new List<string>(BtnNames.Keys);
-            managed.AddRange(new string[] { "deadzone", "invert", "stickl", "stickr", "swapsticks", "swaptriggers" });
+            managed.AddRange(new string[] { "deadzone", "invert", "stickl", "stickr", "swapsticks", "swaptriggers", "fulltilt", "calibration" });
             List<string> outp = new List<string>();
             bool inside = false; int at = -1;
             foreach (string raw in File.ReadAllLines(IniPath))
@@ -518,6 +530,12 @@ namespace PadBridge
                 add.Add("stickl=" + AxisName(p.LX) + "," + AxisName(p.LY));
                 add.Add("stickr=" + AxisName(p.RX) + "," + AxisName(p.RY));
             }
+            add.Add("fulltilt=" + p.FullTilt.ToString(CultureInfo.InvariantCulture));
+            List<string> cal = new List<string>();
+            foreach (KeyValuePair<int, double[]> c in p.Cal)
+                cal.Add(AxisName(c.Key) + ":" + c.Value[0].ToString("0.####", CultureInfo.InvariantCulture) + ":" +
+                    c.Value[1].ToString("0.####", CultureInfo.InvariantCulture) + ":" + c.Value[2].ToString("0.####", CultureInfo.InvariantCulture));
+            if (cal.Count > 0) add.Add("calibration=" + string.Join("|", cal.ToArray()));
             add.Add("swapsticks=" + (p.SwapSticks ? "1" : "0"));
             add.Add("swaptriggers=" + (p.SwapTriggers ? "1" : "0"));
             outp.InsertRange(at, add);
@@ -570,14 +588,28 @@ namespace PadBridge
             if (th != null) th.Join(1500);
         }
 
-        static short Stick(double n, bool invert, double dz)
+        // raw 0..1 position -> -1..1, using the calibrated range if there is one
+        static double Scaled(double n, int axis, Profile p)
         {
-            double v = n * 2.0 - 1.0, a = Math.Abs(v);
-            if (a < dz) return 0;
-            a = (a - dz) / (1.0 - dz); if (a > 1) a = 1;
-            v = v < 0 ? -a : a;
-            if (invert) v = -v;
-            return (short)(v * 32767.0);
+            double[] c;
+            if (!p.Cal.TryGetValue(axis, out c)) return Math.Max(-1.0, Math.Min(1.0, n * 2.0 - 1.0));
+            double d = n - c[1], span = d < 0 ? c[1] - c[0] : c[2] - c[1];
+            return span > 0 ? Math.Max(-1.0, Math.Min(1.0, d / span)) : 0;
+        }
+
+        // deadzone and full tilt apply to the whole stick (distance from center), so every direction feels the same
+        public static void Stick(Profile p, IDictionary<int, double> pos, int xa, int ya, bool invX, bool invY, out short ox, out short oy)
+        {
+            ox = 0; oy = 0;
+            double n, x = 0, y = 0;
+            if (pos.TryGetValue(xa, out n)) x = Scaled(n, xa, p);
+            if (pos.TryGetValue(ya, out n)) y = Scaled(n, ya, p);
+            double m = Math.Sqrt(x * x + y * y);
+            if (m <= 0 || m < p.Deadzone) return;
+            double outer = Math.Max(p.FullTilt, p.Deadzone + 0.05);
+            double k = Math.Min(1.0, (m - p.Deadzone) / (outer - p.Deadzone)) / m;
+            x *= k * (invX ? -1 : 1); y *= k * (invY ? -1 : 1);
+            ox = (short)(x * 32767.0); oy = (short)(y * 32767.0);
         }
 
         static void Resolve(Profile prof, Dictionary<ushort, Axis> axes, out int lxa, out int lya, out int rxa, out int rya,
@@ -748,12 +780,11 @@ namespace PadBridge
                         else rt = (byte)Math.Max(rt, (int)((0.5 - ax.Norm) * 510.0));
                     }
 
-                    double dz = prof.Deadzone;
-                    short lx = 0, ly = 0, rx = 0, ry = 0;
-                    if (lxa > 0 && axes.TryGetValue((ushort)lxa, out ax)) lx = Stick(ax.Norm, prof.Invert.Contains("LX"), dz);
-                    if (lya > 0 && axes.TryGetValue((ushort)lya, out ax)) ly = Stick(ax.Norm, prof.Invert.Contains("LY"), dz);
-                    if (rxa > 0 && axes.TryGetValue((ushort)rxa, out ax)) rx = Stick(ax.Norm, prof.Invert.Contains("RX"), dz);
-                    if (rya > 0 && axes.TryGetValue((ushort)rya, out ax)) ry = Stick(ax.Norm, prof.Invert.Contains("RY"), dz);
+                    short lx, ly, rx, ry;
+                    Dictionary<int, double> cur = new Dictionary<int, double>();
+                    foreach (Axis m in axes.Values) if (m.Seen) cur[m.Usage] = m.Norm;
+                    Stick(prof, cur, lxa, lya, prof.Invert.Contains("LX"), prof.Invert.Contains("LY"), out lx, out ly);
+                    Stick(prof, cur, rxa, rya, prof.Invert.Contains("RX"), prof.Invert.Contains("RY"), out rx, out ry);
 
                     if (prof.SwapTriggers) { byte tt = lt; lt = rt; rt = tt; }
                     if (prof.SwapSticks) { short tx = lx, ty = ly; lx = rx; ly = ry; rx = tx; ry = ty; }
@@ -1019,6 +1050,169 @@ namespace PadBridge
     }
 
     // ------------------------------------------------------------------ bind editor
+    // controller picture: every Xbox control with the input bound to it, lit while pressed
+    class PadView : Control
+    {
+        public Profile Prof;
+        public int[] Held = new int[0];
+        public string Waiting;
+        public PointF LStick, RStick;               // -1..1, up is positive
+        public Action<string> Picked;
+        public static readonly Color Back = Color.FromArgb(26, 33, 41);
+
+        // name, control x, y, label x, y   (drawn on a 720 x 460 canvas)
+        static readonly object[][] Spots = {
+            new object[]{"LT",255,86,8,40},    new object[]{"LB",255,108,8,92},   new object[]{"LS",255,175,8,150},
+            new object[]{"Up",300,228,8,208},  new object[]{"Left",278,250,8,260}, new object[]{"Down",300,272,8,312},
+            new object[]{"Right",322,250,8,364},
+            new object[]{"RT",465,86,592,40},  new object[]{"RB",465,108,592,92}, new object[]{"Y",465,148,592,144},
+            new object[]{"B",492,175,592,196}, new object[]{"A",465,202,592,248}, new object[]{"RS",420,250,592,330},
+            new object[]{"Back",330,175,145,8}, new object[]{"Guide",360,145,256,8}, new object[]{"Start",390,175,367,8},
+            new object[]{"X",438,175,486,8} };
+
+        public PadView() { DoubleBuffered = true; ResizeRedraw = true; Cursor = Cursors.Hand; }
+
+        float Zoom { get { return Math.Min(Width / 720f, Height / 460f); } }
+
+        static RectangleF LabelBox(object[] s) { return new RectangleF((int)s[3], (int)s[4], (int)s[4] < 20 ? 105 : 120, 40); }
+
+        static System.Drawing.Drawing2D.GraphicsPath Round(float x, float y, float w, float h, float r)
+        {
+            System.Drawing.Drawing2D.GraphicsPath p = new System.Drawing.Drawing2D.GraphicsPath();
+            p.AddArc(x, y, r * 2, r * 2, 180, 90); p.AddArc(x + w - r * 2, y, r * 2, r * 2, 270, 90);
+            p.AddArc(x + w - r * 2, y + h - r * 2, r * 2, r * 2, 0, 90); p.AddArc(x, y + h - r * 2, r * 2, r * 2, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        static void DrawBody(Graphics g, Pen edge, Brush fill)
+        {
+            using (System.Drawing.Drawing2D.GraphicsPath p = new System.Drawing.Drawing2D.GraphicsPath())
+            {
+                p.AddBezier(250, 120, 300, 112, 420, 112, 470, 120);
+                p.AddBezier(470, 120, 530, 122, 545, 165, 556, 215);
+                p.AddBezier(556, 215, 575, 300, 585, 370, 538, 378);
+                p.AddBezier(538, 378, 500, 384, 480, 315, 438, 306);
+                p.AddBezier(438, 306, 390, 298, 330, 298, 282, 306);
+                p.AddBezier(282, 306, 240, 315, 220, 384, 182, 378);
+                p.AddBezier(182, 378, 135, 370, 145, 300, 164, 215);
+                p.AddBezier(164, 215, 175, 165, 190, 122, 250, 120);
+                p.CloseFigure();
+                g.FillPath(fill, p); g.DrawPath(edge, p);
+            }
+        }
+
+        bool Down(string n) { return Prof != null && Prof.Btn[n] != 0 && Array.IndexOf(Held, Prof.Btn[n]) >= 0; }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.ScaleTransform(Zoom, Zoom);
+
+            using (Font f = new Font("Segoe UI", 11, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font bold = new Font("Segoe UI", 12, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Pen line = new Pen(Color.FromArgb(110, 120, 140, 170)))
+            using (Pen edge = new Pen(Color.FromArgb(128, 145, 172), 2))
+            using (Brush body = new SolidBrush(Color.FromArgb(38, 46, 60)))
+            using (Brush part = new SolidBrush(Color.FromArgb(58, 69, 88)))
+            using (Brush idle = new SolidBrush(Color.FromArgb(40, 48, 62)))
+            using (Brush lit = new SolidBrush(Color.FromArgb(46, 160, 80)))
+            using (Brush wait = new SolidBrush(Color.FromArgb(214, 126, 20)))
+            using (StringFormat mid = new StringFormat())
+            {
+                mid.Alignment = mid.LineAlignment = StringAlignment.Center;
+
+                // triggers and bumpers sit behind the body
+                foreach (string n in new string[] { "LT", "RT", "LB", "RB" })
+                {
+                    bool left = n[0] == 'L', trig = n[1] == 'T';
+                    RectangleF r = trig ? new RectangleF(left ? 228 : 438, 76, 54, 22) : new RectangleF(left ? 210 : 420, 100, 90, 22);
+                    using (System.Drawing.Drawing2D.GraphicsPath p = Round(r.X, r.Y, r.Width, r.Height, 8))
+                    {
+                        g.FillPath(n == Waiting ? wait : Down(n) ? lit : part, p); g.DrawPath(edge, p);
+                    }
+                }
+                DrawBody(g, edge, body);
+
+                // one cross-shaped d-pad
+                using (System.Drawing.Drawing2D.GraphicsPath p = Round(289, 217, 22, 66, 5)) g.FillPath(part, p);
+                using (System.Drawing.Drawing2D.GraphicsPath p = Round(267, 239, 66, 22, 5)) g.FillPath(part, p);
+
+                foreach (object[] s in Spots)
+                {
+                    string n = (string)s[0];
+                    float cx = (int)s[1], cy = (int)s[2];
+                    Brush mark = n == Waiting ? wait : Down(n) ? lit : null;
+                    if (n == "LS" || n == "RS")
+                    {
+                        PointF p = n == "LS" ? LStick : RStick;
+                        float tx = cx + p.X * 11, ty = cy - p.Y * 11;
+                        g.FillEllipse(idle, cx - 31, cy - 31, 62, 62); g.DrawEllipse(edge, cx - 31, cy - 31, 62, 62);
+                        g.FillEllipse(mark ?? part, tx - 21, ty - 21, 42, 42); g.DrawEllipse(edge, tx - 21, ty - 21, 42, 42);
+                    }
+                    else if (n == "Up" || n == "Down" || n == "Left" || n == "Right")
+                    {
+                        if (mark != null) g.FillRectangle(mark, cx - 10, cy - 10, 20, 20);
+                    }
+                    else if (n != "LT" && n != "RT" && n != "LB" && n != "RB")
+                    {
+                        float r = n == "Back" || n == "Start" ? 9 : n == "Guide" ? 15 : 13;
+                        g.FillEllipse(mark ?? part, cx - r, cy - r, r * 2, r * 2);
+                        g.DrawEllipse(edge, cx - r, cy - r, r * 2, r * 2);
+                        if (n == "Back" || n == "Start")        // minus and plus
+                        {
+                            g.FillRectangle(Brushes.White, cx - 5, cy - 1, 10, 2);
+                            if (n == "Start") g.FillRectangle(Brushes.White, cx - 1, cy - 5, 2, 10);
+                        }
+                        else if (n == "Guide")                  // home
+                        {
+                            g.FillPolygon(Brushes.White, new PointF[] { new PointF(cx - 9, cy - 1), new PointF(cx, cy - 9), new PointF(cx + 9, cy - 1) });
+                            g.FillRectangle(Brushes.White, cx - 6, cy - 2, 12, 9);
+                            g.FillRectangle(mark ?? part, cx - 2, cy + 2, 4, 5);
+                        }
+                        else g.DrawString(n, bold, Brushes.White, new RectangleF(cx - 16, cy - 16, 32, 32), mid);
+                    }
+                }
+
+                foreach (object[] s in Spots)
+                {
+                    string n = (string)s[0];
+                    float cx = (int)s[1], cy = (int)s[2];
+                    RectangleF box = LabelBox(s);
+                    PointF from = box.Y < 20 ? new PointF(box.X + box.Width / 2, box.Bottom)
+                        : new PointF(box.X < cx ? box.Right : box.X, box.Y + box.Height / 2);
+                    // stop the leader short of the control so it never covers a letter
+                    float dx = cx - from.X, dy = cy - from.Y, len = (float)Math.Sqrt(dx * dx + dy * dy);
+                    float gap = n == "LS" || n == "RS" ? 31 : n == "LT" || n == "RT" ? 28 : n == "LB" || n == "RB" ? 45 : 13;
+                    // bent leaders where a straight one would cross another control
+                    if (n == "Down" || n == "Right") g.DrawLines(line, new PointF[] { from, new PointF(cx, from.Y), new PointF(cx, cy + 12) });
+                    else if (n == "X") g.DrawLines(line, new PointF[] { from, new PointF(cx, 130), new PointF(cx, cy - 13) });
+                    else if (len > gap) g.DrawLine(line, from.X, from.Y, cx - dx * gap / len, cy - dy * gap / len);
+
+                    Brush mark = n == Waiting ? wait : Down(n) ? lit : null;
+                    using (System.Drawing.Drawing2D.GraphicsPath p = Round(box.X, box.Y, box.Width, box.Height, 6))
+                    {
+                        g.FillPath(mark ?? idle, p); g.DrawPath(line, p);
+                    }
+                    string title = n == "Back" ? "- (Back)" : n == "Start" ? "+ (Start)" : n == "Guide" ? "Home" : n == "LS" ? "Left stick click" : n == "RS" ? "Right stick click" :
+                        n == "Up" || n == "Down" || n == "Left" || n == "Right" ? "D-pad " + n : n;
+                    string bound = n == Waiting ? "Press..." : Prof == null ? "" : Src.Label(Prof.Btn[n]);
+                    g.DrawString(title, bold, Brushes.White, new RectangleF(box.X, box.Y + 2, box.Width, 18), mid);
+                    g.DrawString(bound, f, Brushes.Gainsboro, new RectangleF(box.X, box.Y + 20, box.Width, 18), mid);
+                }
+                g.DrawString("Click a label to rebind. Green = pressed.", f, Brushes.Gainsboro, new RectangleF(0, 432, 720, 20), mid);
+            }
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            PointF p = new PointF(e.X / Zoom, e.Y / Zoom);
+            foreach (object[] s in Spots)
+                if (LabelBox(s).Contains(p) && Picked != null) { Picked((string)s[0]); return; }
+        }
+    }
+
     class BindForm : Form
     {
         static readonly string[] Names = { "A", "B", "X", "Y", "LB", "RB", "LT", "RT",
@@ -1028,7 +1222,11 @@ namespace PadBridge
         readonly ComboBox pads = new ComboBox();
         readonly Dictionary<string, Button> buttons = new Dictionary<string, Button>();
         readonly CheckBox swapS = new CheckBox(), swapT = new CheckBox(), invL = new CheckBox(), invR = new CheckBox();
-        readonly NumericUpDown dead = new NumericUpDown();
+        readonly NumericUpDown dead = new NumericUpDown(), full = new NumericUpDown();
+        readonly Button calib = new Button();
+        readonly Label live = new Label();
+        readonly PadView view = new PadView();
+        Dictionary<int, double[]> calNow;          // non-null while calibrating
         readonly Label hint = new Label();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         List<Worker> list = new List<Worker>();
@@ -1044,7 +1242,10 @@ namespace PadBridge
             Icon = TrayApp.MakeIcon();
             Font = new Font("Segoe UI", 9);
             AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(440, 500);
+            ClientSize = new Size(1172, 575);
+            view.SetBounds(444, 48, 720, 460); view.BackColor = PadView.Back;
+            view.Picked = delegate(string n) { StartBind(n); };
+            Controls.Add(view);
             FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen; KeyPreview = true;
 
@@ -1077,19 +1278,25 @@ namespace PadBridge
             sr.Click += delegate { StartStick(true); };
             Controls.Add(sl); Controls.Add(sr);
 
-            hint.SetBounds(12, 415, 416, 36); Controls.Add(hint);
+            Label fl = new Label(); fl.Text = "Full tilt at %"; fl.SetBounds(12, 418, 110, 20); Controls.Add(fl);
+            full.Minimum = 60; full.Maximum = 100; full.Value = 90; full.SetBounds(126, 415, 60, 24); Controls.Add(full);
+            calib.Text = "Calibrate sticks"; calib.SetBounds(228, 413, 200, 28);
+            calib.Click += delegate { Calibrate(); };
+            Controls.Add(calib);
+            live.SetBounds(12, 450, 416, 20); Controls.Add(live);
+            hint.SetBounds(12, 473, 416, 52); Controls.Add(hint);
 
-            Button save = new Button(); save.Text = "&Save"; save.SetBounds(248, 460, 85, 28);
+            Button save = new Button(); save.Text = "&Save"; save.SetBounds(248, 535, 85, 28);
             save.Click += delegate { SaveProfile(); };
-            Button def = new Button(); def.Text = "&Defaults"; def.SetBounds(12, 460, 85, 28);
+            Button def = new Button(); def.Text = "&Defaults"; def.SetBounds(12, 535, 85, 28);
             def.Click += delegate { if (prof != null) { prof = new Profile(); waiting = null; Show_(); hint.Text = "Defaults loaded. Press Save to keep them."; } };
-            Button close = new Button(); close.Text = "&Close"; close.SetBounds(343, 460, 85, 28);
+            Button close = new Button(); close.Text = "&Close"; close.SetBounds(343, 535, 85, 28);
             close.Click += delegate { Close(); };
             Controls.Add(save); Controls.Add(def); Controls.Add(close);
 
             KeyDown += delegate(object o, KeyEventArgs e)
             {
-                if (stickStep != 0 && e.KeyCode == Keys.Escape) { stickStep = 0; hint.Text = "Cancelled."; e.Handled = e.SuppressKeyPress = true; return; }
+                if ((stickStep != 0 || calNow != null) && e.KeyCode == Keys.Escape) { stickStep = 0; EndCalibrate(); hint.Text = "Cancelled."; e.Handled = e.SuppressKeyPress = true; return; }
                 if (waiting == null) return;
                 if (e.KeyCode == Keys.Escape) { waiting = null; Show_(); }
                 else if (e.KeyCode == Keys.Delete) Assign(0);
@@ -1119,7 +1326,7 @@ namespace PadBridge
         {
             if (pads.SelectedIndex < 0) return;
             Worker w = list[pads.SelectedIndex];
-            vid = w.vid; pid = w.pid; waiting = null; stickStep = 0;
+            vid = w.vid; pid = w.pid; waiting = null; stickStep = 0; EndCalibrate();
             prof = Config.For(vid, pid);
             hint.Text = "Click a bind, then press the input on your controller. Games get no input while this window is open.";
             Show_();
@@ -1132,9 +1339,11 @@ namespace PadBridge
                 buttons[n].Enabled = prof != null;
                 buttons[n].Text = waiting == n ? "Press..." : prof == null ? "" : Src.Label(prof.Btn[n]);
             }
+            view.Prof = prof; view.Waiting = waiting; view.Invalidate();
             if (prof == null) return;
             swapS.Checked = prof.SwapSticks; swapT.Checked = prof.SwapTriggers;
             invL.Checked = !prof.Invert.Contains("LY"); invR.Checked = !prof.Invert.Contains("RY");
+            full.Value = (decimal)Math.Max(60, Math.Min(100, Math.Round(prof.FullTilt * 100)));
             dead.Value = (decimal)Math.Max(0, Math.Min(50, Math.Round(prof.Deadzone * 100)));
         }
 
@@ -1145,6 +1354,7 @@ namespace PadBridge
             if (invL.Checked) prof.Invert.Remove("LY"); else prof.Invert.Add("LY");
             if (invR.Checked) prof.Invert.Remove("RY"); else prof.Invert.Add("RY");
             prof.Deadzone = (double)dead.Value / 100.0;
+            prof.FullTilt = (double)full.Value / 100.0;
         }
 
         Worker Current()
@@ -1157,7 +1367,7 @@ namespace PadBridge
             Worker w = Current();
             if (prof == null || w == null) return;
             ReadOptions();
-            stickStep = 0;
+            stickStep = 0; EndCalibrate();
             waiting = name; baseline = new List<int>(w.Held);
             hint.Text = "Press a button or d-pad direction for " + name + ". Esc = cancel, Delete = unbind.";
             Show_();
@@ -1182,7 +1392,7 @@ namespace PadBridge
         {
             Worker w = Current();
             if (prof == null || w == null) return;
-            ReadOptions(); waiting = null; Show_();
+            ReadOptions(); EndCalibrate(); waiting = null; Show_();
             rightStick = right; stickStep = 1; rest = w.AxisPos;
         }
 
@@ -1218,6 +1428,74 @@ namespace PadBridge
             hint.Text = "Stick set. Press Save to apply.";
         }
 
+        // which axes the sticks use (same auto-detection as the worker)
+        int[] StickAxes(IDictionary<int, double> pos)
+        {
+            int rx = prof.RX, ry = prof.RY;
+            if (!prof.StickRSet)
+            {
+                bool z = pos.ContainsKey(0x32) && pos.ContainsKey(0x35);
+                rx = z ? 0x32 : 0x33; ry = z ? 0x35 : 0x34;
+            }
+            return new int[] { prof.LX, prof.LY, rx, ry };
+        }
+
+        void EndCalibrate() { calNow = null; calib.Text = "Calibrate sticks"; }
+
+        void Calibrate()
+        {
+            Worker w = Current();
+            if (prof == null || w == null) return;
+            ReadOptions(); waiting = null; stickStep = 0; Show_();
+            IDictionary<int, double> pos = w.AxisPos;
+            if (calNow == null)
+            {
+                calNow = new Dictionary<int, double[]>();
+                double n;
+                foreach (int a in StickAxes(pos)) if (pos.TryGetValue(a, out n)) calNow[a] = new double[] { n, n, n };
+                if (calNow.Count == 0) { calNow = null; hint.Text = "No stick input yet. Move a stick, let go, then try again."; return; }
+                calib.Text = "Done calibrating";
+                hint.Text = "Roll BOTH sticks around their outer edge 3 times, let go, then click Done.";
+                return;
+            }
+            int good = 0;
+            foreach (KeyValuePair<int, double[]> c in calNow)
+                if (c.Value[1] - c.Value[0] > 0.2 && c.Value[2] - c.Value[1] > 0.2) { prof.Cal[c.Key] = c.Value; good++; }
+            int total = calNow.Count;
+            EndCalibrate();
+            hint.Text = good == total ? "Calibrated. Push the sticks to check, then press Save."
+                : "Only " + good + " of " + total + " directions got enough movement. Try Calibrate again.";
+        }
+
+        void TickSticks(Worker w)
+        {
+            IDictionary<int, double> pos = w.AxisPos;
+            if (calNow != null)
+                foreach (KeyValuePair<int, double[]> c in calNow)
+                {
+                    double n;
+                    if (!pos.TryGetValue(c.Key, out n)) continue;
+                    c.Value[0] = Math.Min(c.Value[0], n); c.Value[2] = Math.Max(c.Value[2], n);
+                }
+            prof.Deadzone = (double)dead.Value / 100.0; prof.FullTilt = (double)full.Value / 100.0;
+            int[] a = StickAxes(pos);
+            short lx, ly, rx, ry;
+            Worker.Stick(prof, pos, a[0], a[1], false, false, out lx, out ly);
+            Worker.Stick(prof, pos, a[2], a[3], false, false, out rx, out ry);
+            short ax, ay, bx, by;
+            Worker.Stick(prof, pos, a[0], a[1], prof.Invert.Contains("LX"), !invL.Checked, out ax, out ay);
+            Worker.Stick(prof, pos, a[2], a[3], prof.Invert.Contains("RX"), !invR.Checked, out bx, out by);
+            PointF pl = new PointF(ax / 32767f, ay / 32767f), pr = new PointF(bx / 32767f, by / 32767f);
+            view.LStick = swapS.Checked ? pr : pl; view.RStick = swapS.Checked ? pl : pr;
+            view.Held = w.Held; view.Invalidate();
+            live.Text = "Stick strength:   left " + Percent(lx, ly) + "%     right " + Percent(rx, ry) + "%";
+        }
+
+        static int Percent(short x, short y)
+        {
+            return (int)Math.Min(100.0, Math.Round(Math.Sqrt((double)x * x + (double)y * y) / 327.67));
+        }
+
         void Tick()
         {
             List<Worker> now = bridge.Pads();
@@ -1227,6 +1505,7 @@ namespace PadBridge
 
             Worker w = Current();
             if (w == null) return;
+            if (prof != null) TickSticks(w);
             if (stickStep != 0) { TickStick(w); return; }
             if (waiting == null) return;
             int[] held = w.Held;

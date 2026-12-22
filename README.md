@@ -12,7 +12,12 @@ Makes DirectInput/HID controllers work as Xbox 360 (XInput) controllers on Windo
 PadBridge asks for administrator rights. Windows SmartScreen may warn you because the app is unsigned.
 
 ## Edit binds
-Double-click the tray icon. Click a bind, then press the input on your controller. If a stick is wrong or dead, use **Set left stick** or **Set right stick**. Click **Save**.
+Double-click the tray icon. The controller diagram shows where every button is bound and lights up as you press. Click a bind or a diagram label, then press the input on your controller. Click **Save**.
+
+## Sticks
+- Walking when you should be running? Click **Calibrate sticks** with your hands off the sticks, roll both around their edges a few times, then click **Done calibrating** and **Save**.
+- Still short of full speed? Lower **Full tilt at %**.
+- If a stick is wrong or dead, use **Set left stick** or **Set right stick**.
 
 ## Build it yourself
 Run `build.bat`. It uses the C# compiler included with .NET Framework 4.
