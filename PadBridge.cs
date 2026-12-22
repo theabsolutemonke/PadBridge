@@ -82,6 +82,8 @@ namespace PadBridge
 
     static class N
     {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteFile(IntPtr h, byte[] buf, uint len, out uint written, IntPtr overlapped);
         public const uint GENERIC_READ = 0x80000000;
         public const uint GENERIC_WRITE = 0x40000000;
         public const uint SHARE_RW = 3;
@@ -209,6 +211,9 @@ namespace PadBridge
         static uint Ctl(uint n) { return (0x2Au << 16) | (2u << 14) | ((0x801u + n) << 2); }
         static readonly uint PLUG = Ctl(0), UNPLUG = Ctl(1), CHECK = Ctl(2), WAIT = Ctl(3), SUBMIT = Ctl(0x201);
 
+        // the rumble request needs read and write access, unlike the others
+        static readonly uint NOTIFY = Ctl(0x200) | (1u << 14);
+
         IntPtr h; uint serial; bool disposed;
         byte[] rep = new byte[20];
         byte[] last = new byte[20];
@@ -249,6 +254,7 @@ namespace PadBridge
                 if (N.DeviceIoControl(h, PLUG, p, 16, null, 0, out r, IntPtr.Zero))
                 {
                     VirtualX360 pad = new VirtualX360(h, s);
+                    pad.BusPath = ifs[0].Path;
                     byte[] w = new byte[8];
                     BitConverter.GetBytes(8).CopyTo(w, 0);
                     BitConverter.GetBytes(s).CopyTo(w, 4);
@@ -261,6 +267,30 @@ namespace PadBridge
             err = "could not plug in a virtual pad (error " + lastErr + ")";
             N.CloseHandle(h);
             return null;
+        }
+
+        public string BusPath;
+        IntPtr listen = new IntPtr(-1);
+
+        // ViGEmBus completes this request each time a game changes the motors
+        public void ListenRumble(Action<byte, byte> motors)
+        {
+            listen = N.CreateFile(BusPath, N.GENERIC_READ | N.GENERIC_WRITE, N.SHARE_RW, IntPtr.Zero, N.OPEN_EXISTING, 0x80, IntPtr.Zero);
+            if (listen == N.INVALID) { Log.W("rumble: cannot open ViGEmBus"); return; }
+            Thread t = new Thread(delegate()
+            {
+                IntPtr own = listen;
+                byte[] q = new byte[12];
+                uint got;
+                while (!disposed)
+                {
+                    BitConverter.GetBytes(12).CopyTo(q, 0); BitConverter.GetBytes(serial).CopyTo(q, 4);
+                    if (!N.DeviceIoControl(own, NOTIFY, q, 12, q, 12, out got, IntPtr.Zero)) { if (!disposed) Log.W("rumble listen error " + Marshal.GetLastWin32Error()); break; }
+                    motors(q[8], q[9]);
+                }
+                N.CloseHandle(own);
+            });
+            t.IsBackground = true; t.Start();
         }
 
         public void Submit(ushort buttons, byte lt, byte rt, short lx, short ly, short rx, short ry)
@@ -284,6 +314,7 @@ namespace PadBridge
         {
             if (disposed) return;
             disposed = true;
+            if (listen != N.INVALID) N.CancelIoEx(listen, IntPtr.Zero);
             try
             {
                 uint r;
@@ -354,6 +385,8 @@ namespace PadBridge
         public HashSet<string> Invert = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public double Deadzone = 0.06;
         public bool SwapSticks, SwapTriggers;
+        public Dictionary<string, string> Act = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { {"P1","A"}, {"P2","B"} };   // what the back buttons press
+        public HashSet<string> Turbo = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public double FullTilt = 0.90;                // stick counts as fully pushed from here
         public Dictionary<int, double[]> Cal = new Dictionary<int, double[]>();   // axis -> min, center, max
 
@@ -363,7 +396,7 @@ namespace PadBridge
             string[] n = { "X", "A", "B", "Y", "LB", "RB", "LT", "RT", "Back", "Start", "LS", "RS", "Guide" };
             for (int i = 0; i < n.Length; i++) Btn[n[i]] = i + 1;
             Invert.Add("LY"); Invert.Add("RY");
-            Btn["Up"] = Src.Up; Btn["Down"] = Src.Down; Btn["Left"] = Src.Left; Btn["Right"] = Src.Right;
+            Btn["P1"] = 0; Btn["P2"] = 0; Btn["Up"] = Src.Up; Btn["Down"] = Src.Down; Btn["Left"] = Src.Left; Btn["Right"] = Src.Right;
         }
     }
 
@@ -388,7 +421,7 @@ namespace PadBridge
         public static readonly string IniPath = Path.Combine(Log.Dir, "padbridge.ini");
         static readonly Dictionary<string, string> BtnNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
             {"a","A"},{"b","B"},{"x","X"},{"y","Y"},{"lb","LB"},{"rb","RB"},{"lt","LT"},{"rt","RT"},
-            {"up","Up"},{"down","Down"},{"left","Left"},{"right","Right"},{"back","Back"},{"start","Start"},{"ls","LS"},{"rs","RS"},{"guide","Guide"} };
+            {"up","Up"},{"down","Down"},{"left","Left"},{"right","Right"},{"back","Back"},{"start","Start"},{"ls","LS"},{"rs","RS"},{"guide","Guide"},{"p1","P1"},{"p2","P2"} };
 
         const string DefaultIni =
 "; PadBridge config. Lines starting with ; are comments.\r\n" +
@@ -474,6 +507,9 @@ namespace PadBridge
                             p.TrigSet = true;
                             if (parts.Length >= 2) { p.LT = AxisId(parts[0]); p.RT = AxisId(parts[1]); } else { p.LT = -1; p.RT = -1; }
                             break;
+                        case "p1action": p.Act["P1"] = v.Trim(); break;
+                        case "p2action": p.Act["P2"] = v.Trim(); break;
+                        case "turbo": p.Turbo.Clear(); foreach (string t in parts) if (t.Trim().Length > 0) p.Turbo.Add(t.Trim()); break;
                         case "fulltilt": p.FullTilt = Math.Max(0.6, Math.Min(1.0, double.Parse(v, CultureInfo.InvariantCulture))); break;
                         case "calibration":
                             p.Cal.Clear();
@@ -501,7 +537,7 @@ namespace PadBridge
         {
             Load(); // creates the file if missing
             List<string> managed = new List<string>(BtnNames.Keys);
-            managed.AddRange(new string[] { "deadzone", "invert", "stickl", "stickr", "swapsticks", "swaptriggers", "fulltilt", "calibration" });
+            managed.AddRange(new string[] { "deadzone", "invert", "stickl", "stickr", "swapsticks", "swaptriggers", "fulltilt", "calibration", "p1action", "p2action", "turbo" });
             List<string> outp = new List<string>();
             bool inside = false; int at = -1;
             foreach (string raw in File.ReadAllLines(IniPath))
@@ -530,6 +566,8 @@ namespace PadBridge
                 add.Add("stickl=" + AxisName(p.LX) + "," + AxisName(p.LY));
                 add.Add("stickr=" + AxisName(p.RX) + "," + AxisName(p.RY));
             }
+            add.Add("p1action=" + p.Act["P1"]); add.Add("p2action=" + p.Act["P2"]);
+            add.Add("turbo=" + string.Join(",", new List<string>(p.Turbo).ToArray()));
             add.Add("fulltilt=" + p.FullTilt.ToString(CultureInfo.InvariantCulture));
             List<string> cal = new List<string>();
             foreach (KeyValuePair<int, double[]> c in p.Cal)
@@ -542,7 +580,17 @@ namespace PadBridge
             File.WriteAllLines(IniPath, outp.ToArray());
         }
 
-        public static Profile For(ushort vid, ushort pid)
+        public static volatile string Game = "";    // foreground game that has its own profile
+
+        public static bool HasGame(string exe)
+        {
+            foreach (string k in Load().Keys) if (k.EndsWith("@" + exe, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        public static Profile For(ushort vid, ushort pid) { return For(vid, pid, Game); }
+
+        public static Profile For(ushort vid, ushort pid, string exe)
         {
             Dictionary<string, Dictionary<string, string>> sec = Load();
             Profile p = new Profile();
@@ -550,6 +598,7 @@ namespace PadBridge
             if (sec.TryGetValue("default", out d)) Apply(p, d);
             string key = vid.ToString("x4") + ":" + pid.ToString("x4");
             if (sec.TryGetValue(key, out d)) Apply(p, d);
+            if (exe.Length > 0 && sec.TryGetValue(key + "@" + exe, out d)) Apply(p, d);
             return p;
         }
     }
@@ -577,6 +626,50 @@ namespace PadBridge
         {
             Path = path; Instance = instance; this.vid = vid; this.pid = pid; this.info = info;
             Name = vid.ToString("X4") + ":" + pid.ToString("X4");
+        }
+
+        // Switch 2 Pro rumble packet format follows SDL's open-source driver (zlib license)
+        public bool CanRumble { get { return vid == 0x057E && pid == 0x2069; } }
+        volatile int motorBits;
+        int testStart; volatile bool testing, closing;
+
+        public void TestRumble() { testStart = Environment.TickCount; testing = true; }
+
+        void RumbleLoop(int length)
+        {
+            IntPtr o = N.CreateFile(Path, N.GENERIC_WRITE, N.SHARE_RW, IntPtr.Zero, N.OPEN_EXISTING, 0, IntPtr.Zero);
+            if (o == N.INVALID) { Log.W(Name + ": rumble open error " + Marshal.GetLastWin32Error()); return; }
+            byte[] r = new byte[Math.Max(64, length)];
+            int seq = 0; bool on = false;
+            while (!closing && !stop)
+            {
+                if (testing && Environment.TickCount - testStart > 700) testing = false;
+                int m = testing ? 0xC0C0 : motorBits;
+                if (m != 0 || on)
+                {
+                    on = m != 0;
+                    if (!Send(o, r, seq++, (m >> 8) * 29000 / 255, (m & 255) * 29000 / 255)) break;
+                }
+                Thread.Sleep(12);
+            }
+            if (on) Send(o, r, seq, 0, 0);
+            N.CloseHandle(o);
+        }
+
+        bool Send(IntPtr o, byte[] r, int seq, int low, int high)
+        {
+            const int hf = 0x187, lf = 0x112;
+            r[0] = 0x02; r[1] = (byte)(0x50 | (seq & 15));
+            r[2] = (byte)(hf & 255);
+            r[3] = (byte)(((high >> 4) & 0xfc) | ((hf >> 8) & 3));
+            r[4] = (byte)((high >> 12) | (lf << 4));
+            r[5] = (byte)((low & 0xc0) | ((lf >> 4) & 0x3f));
+            r[6] = (byte)(low >> 8);
+            Array.Copy(r, 1, r, 0x11, 6);
+            uint n;
+            if (N.WriteFile(o, r, (uint)r.Length, out n, IntPtr.Zero)) return true;
+            Log.W(Name + ": rumble write error " + Marshal.GetLastWin32Error());
+            return false;
         }
 
         public void Start() { th = new Thread(Run); th.IsBackground = true; th.Name = "pad-" + Name; th.Start(); }
@@ -687,6 +780,13 @@ namespace PadBridge
                 Log.W(Name + ": bridged (axes: " + axes.Count + ", path " + Path + ")");
                 info("Controller " + Name + " connected as Xbox 360 pad");
 
+                if (CanRumble)
+                {
+                    int length = caps.OutputReportByteLength;
+                    Thread rt2 = new Thread(delegate() { RumbleLoop(length); }); rt2.IsBackground = true; rt2.Start();
+                    pad.ListenRumble(delegate(byte large, byte small) { motorBits = (large << 8) | small; });
+                }
+
                 byte[] buf = new byte[caps.InputReportByteLength];
                 HashSet<int> down = new HashSet<int>();
                 int dpadBtn = 0;
@@ -767,9 +867,12 @@ namespace PadBridge
                     foreach (KeyValuePair<string, int> kv in prof.Btn)
                     {
                         if (!held.Contains(kv.Value)) continue;
-                        if (kv.Key.Equals("LT", StringComparison.OrdinalIgnoreCase)) lt = 255;
-                        else if (kv.Key.Equals("RT", StringComparison.OrdinalIgnoreCase)) rt = 255;
-                        else { ushort f; if (Flags.TryGetValue(kv.Key, out f)) btn |= f; }
+                        string o = kv.Key, act;
+                        if (prof.Act.TryGetValue(o, out act)) o = act;
+                        if (prof.Turbo.Contains(o) && ((Environment.TickCount / 60) & 1) != 0) continue;
+                        if (o.Equals("LT", StringComparison.OrdinalIgnoreCase)) lt = 255;
+                        else if (o.Equals("RT", StringComparison.OrdinalIgnoreCase)) rt = 255;
+                        else { ushort f; if (Flags.TryGetValue(o, out f)) btn |= f; }
                     }
                     Axis ax;
                     if (lta > 0 && axes.TryGetValue((ushort)lta, out ax)) lt = (byte)Math.Max(lt, (int)(ax.Norm * 255.0));
@@ -794,6 +897,7 @@ namespace PadBridge
             catch (Exception e) { Log.W(Name + ": " + e); }
             finally
             {
+                closing = true;
                 if (pad != null) { pad.Dispose(); pad = null; }
                 if (pd != IntPtr.Zero) N.HidD_FreePreparsedData(pd);
                 if (h != N.INVALID) { N.CloseHandle(h); h = N.INVALID; }
@@ -958,6 +1062,15 @@ namespace PadBridge
             ContextMenuStrip m = new ContextMenuStrip();
             m.Items.Add(statusItem); m.Items.Add(new ToolStripSeparator());
             m.Items.Add(binds); m.Items.Add(reconnect); m.Items.Add(autoItem); m.Items.Add(cfg); m.Items.Add(log); m.Items.Add(help);
+            m.Items.Add("Test rumble", null, delegate
+            {
+                List<Worker> pads = bridge.Pads();
+                foreach (Worker w in pads)
+                    if (w.CanRumble) w.TestRumble();
+                    else ni.ShowBalloonTip(4000, "PadBridge", "Rumble isn't supported for controller " + w.Name + " yet.", ToolTipIcon.Info);
+                if (pads.Count == 0) ni.ShowBalloonTip(3000, "PadBridge", "No controller connected.", ToolTipIcon.Info);
+            });
+            m.Items.Add("Setup check...", null, delegate { new SetupForm().ShowDialog(); });
             m.Items.Add(new ToolStripSeparator()); m.Items.Add(exit);
 
             ni.Icon = MakeIcon(); ni.Text = "PadBridge"; ni.ContextMenuStrip = m; ni.Visible = true;
@@ -966,7 +1079,7 @@ namespace PadBridge
             string marker = Path.Combine(Log.Dir, "first.run");
             if (!File.Exists(marker))
             {
-                CheckDrivers();
+                new SetupForm().ShowDialog();
                 if (MessageBox.Show("Start PadBridge automatically when Windows starts?\n\nIt runs in the tray near the clock. Double-click its icon to edit binds.",
                     "Welcome to PadBridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
                     SetAutostart(true);
@@ -977,7 +1090,56 @@ namespace PadBridge
             bridge.Status += delegate(string s) { Post(delegate { statusItem.Text = s; ni.Text = s.Length > 63 ? s.Substring(0, 63) : s; }); };
             bridge.Info += delegate(string s) { Post(delegate { ni.ShowBalloonTip(4000, "PadBridge", s, ToolTipIcon.Info); }); };
             bridge.Start();
+
+            System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
+            watch.Interval = 1000; watch.Tick += delegate { WatchGame(); }; watch.Start();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate { CheckUpdate(m); });
             Application.ApplicationExit += delegate { bridge.Stop(); };
+        }
+
+        const string Version = "2.5";
+        string lastExe = "";
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
+
+        void WatchGame()
+        {
+            try
+            {
+                uint id; GetWindowThreadProcessId(GetForegroundWindow(), out id);
+                if (id == 0 || id == Process.GetCurrentProcess().Id) return;
+                string exe = Process.GetProcessById((int)id).ProcessName.ToLower();
+                if (exe == lastExe) return;
+                lastExe = exe;
+                string game = Config.HasGame(exe) ? exe : "";
+                if (game == Config.Game) return;
+                Config.Game = game;
+                foreach (Worker w in bridge.Pads()) w.Reload = true;
+            }
+            catch { }
+        }
+
+        void CheckUpdate(ContextMenuStrip menu)
+        {
+            try
+            {
+                System.Net.ServicePointManager.SecurityProtocol = (System.Net.SecurityProtocolType)3072;   // TLS 1.2
+                using (System.Net.WebClient web = new System.Net.WebClient())
+                {
+                    web.Headers.Add("User-Agent", "PadBridge");
+                    string json = web.DownloadString("https://api.github.com/repos/theabsolutemonke/PadBridge/releases/latest");
+                    System.Text.RegularExpressions.Match hit = System.Text.RegularExpressions.Regex.Match(json, "\"tag_name\"\\s*:\\s*\"v?([0-9]+\\.[0-9.]+)\"");
+                    if (!hit.Success || new System.Version(hit.Groups[1].Value) <= new System.Version(Version)) return;
+                    string v = hit.Groups[1].Value;
+                    Post(delegate
+                    {
+                        menu.Items.Insert(2, new ToolStripMenuItem("Download update " + v, null, delegate { Open("https://github.com/theabsolutemonke/PadBridge/releases/latest"); }));
+                        ni.ShowBalloonTip(5000, "PadBridge", "Version " + v + " is available. Right-click the tray icon to get it.", ToolTipIcon.Info);
+                    });
+                }
+            }
+            catch (Exception e) { Log.W("update check: " + e.Message); }
         }
 
         BindForm form;
@@ -1000,13 +1162,7 @@ namespace PadBridge
         static void Open(string url) { try { Process.Start(url); } catch { } }
 
         // tell new users what is missing and take them to the download
-        static void CheckDrivers()
-        {
-            if (!VirtualX360.BusPresent() && MessageBox.Show(
-                "PadBridge needs the free ViGEmBus driver to work.\n\nOpen its download page?",
-                "PadBridge setup", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
-                Open("https://github.com/nefarius/ViGEmBus/releases");
-        }
+
 
         // ---- autostart via an elevated Task Scheduler logon task (no 72h kill, no UAC prompt)
         static int Schtasks(string args)
@@ -1197,7 +1353,7 @@ namespace PadBridge
                     }
                     string title = n == "Back" ? "- (Back)" : n == "Start" ? "+ (Start)" : n == "Guide" ? "Home" : n == "LS" ? "Left stick click" : n == "RS" ? "Right stick click" :
                         n == "Up" || n == "Down" || n == "Left" || n == "Right" ? "D-pad " + n : n;
-                    string bound = n == Waiting ? "Press..." : Prof == null ? "" : Src.Label(Prof.Btn[n]);
+                    string bound = n == Waiting ? "Press..." : Prof == null ? "" : Src.Label(Prof.Btn[n]) + (Prof.Turbo.Contains(n) ? " turbo" : "");
                     g.DrawString(title, bold, Brushes.White, new RectangleF(box.X, box.Y + 2, box.Width, 18), mid);
                     g.DrawString(bound, f, Brushes.Gainsboro, new RectangleF(box.X, box.Y + 20, box.Width, 18), mid);
                 }
@@ -1210,6 +1366,39 @@ namespace PadBridge
             PointF p = new PointF(e.X / Zoom, e.Y / Zoom);
             foreach (object[] s in Spots)
                 if (LabelBox(s).Contains(p) && Picked != null) { Picked((string)s[0]); return; }
+        }
+    }
+
+    class SetupForm : Form
+    {
+        public SetupForm()
+        {
+            Text = "PadBridge - Setup check"; Font = new Font("Segoe UI", 9); ClientSize = new Size(420, 150);
+            FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
+            Fill();
+        }
+
+        void Fill()
+        {
+            Controls.Clear();
+            Row(14, "ViGEmBus (required)", VirtualX360.BusPresent(), "https://github.com/nefarius/ViGEmBus/releases");
+            bool hide = false;
+            foreach (string root in new string[] { Environment.GetEnvironmentVariable("ProgramW6432"), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles) })
+                if (!string.IsNullOrEmpty(root) && Directory.Exists(Path.Combine(root, @"Nefarius Software Solutions\HidHide"))) hide = true;
+            Row(54, "HidHide (recommended)", hide, "https://github.com/nefarius/HidHide/releases");
+            Button again = new Button(); again.Text = "Check again"; again.SetBounds(206, 106, 100, 28); again.Click += delegate { Fill(); };
+            Button ok = new Button(); ok.Text = "Continue"; ok.SetBounds(312, 106, 94, 28); ok.Click += delegate { Close(); };
+            Controls.Add(again); Controls.Add(ok);
+        }
+
+        void Row(int y, string name, bool found, string url)
+        {
+            Label l = new Label(); l.Text = name + ":  " + (found ? "installed" : "not found"); l.SetBounds(14, y + 5, 280, 20);
+            l.ForeColor = found ? Color.Green : Color.Firebrick; Controls.Add(l);
+            if (found) return;
+            Button b = new Button(); b.Text = "Download"; b.SetBounds(312, y, 94, 28);
+            b.Click += delegate { try { Process.Start(url); } catch { } }; Controls.Add(b);
         }
     }
 
@@ -1226,6 +1415,9 @@ namespace PadBridge
         readonly Button calib = new Button();
         readonly Label live = new Label();
         readonly PadView view = new PadView();
+        readonly ComboBox games = new ComboBox();
+        readonly Dictionary<string, ComboBox> acts = new Dictionary<string, ComboBox>();
+        string Exe { get { return games.SelectedIndex > 0 ? (string)games.SelectedItem : ""; } }
         Dictionary<int, double[]> calNow;          // non-null while calibrating
         readonly Label hint = new Label();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -1242,7 +1434,26 @@ namespace PadBridge
             Icon = TrayApp.MakeIcon();
             Font = new Font("Segoe UI", 9);
             AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(1172, 575);
+            ClientSize = new Size(1172, 645);
+            games.DropDownStyle = ComboBoxStyle.DropDownList; games.SetBounds(530, 12, 260, 24);
+            Label gl = new Label(); gl.Text = "Settings for:"; gl.SetBounds(444, 15, 84, 20); Controls.Add(gl); Controls.Add(games);
+            games.Items.Add("All games");
+            foreach (Process pr in Process.GetProcesses())
+                try { if (pr.MainWindowHandle != IntPtr.Zero && pr.Id != Process.GetCurrentProcess().Id && !games.Items.Contains(pr.ProcessName.ToLower())) games.Items.Add(pr.ProcessName.ToLower()); } catch { }
+            games.SelectedIndex = 0;
+            games.SelectedIndexChanged += delegate { LoadPad(); };
+            foreach (string id in new string[] { "P1", "P2" })
+            {
+                string n = id; int y = n == "P1" ? 532 : 566;
+                Label l = new Label(); l.Text = n == "P1" ? "Back button L" : "Back button R"; l.SetBounds(12, y + 5, 90, 20); Controls.Add(l);
+                Button pb = new Button(); pb.SetBounds(106, y, 116, 27); pb.Click += delegate { StartBind(n); }; buttons[n] = pb; Controls.Add(pb);
+                Label t = new Label(); t.Text = "presses"; t.SetBounds(232, y + 5, 55, 20); Controls.Add(t);
+                ComboBox c = new ComboBox(); c.DropDownStyle = ComboBoxStyle.DropDownList; c.SetBounds(290, y + 2, 138, 24);
+                c.Items.AddRange(Names); acts[n] = c; Controls.Add(c);
+                c.SelectionChangeCommitted += delegate { if (prof != null) prof.Act[n] = (string)c.SelectedItem; };
+            }
+            Label tl = new Label(); tl.Text = "Right-click a bind to toggle turbo (rapid press)."; tl.SetBounds(444, 520, 400, 20); Controls.Add(tl);
+
             view.SetBounds(444, 48, 720, 460); view.BackColor = PadView.Back;
             view.Picked = delegate(string n) { StartBind(n); };
             Controls.Add(view);
@@ -1265,6 +1476,16 @@ namespace PadBridge
                 buttons[name] = btn; Controls.Add(btn);
             }
 
+            foreach (string id in Names)
+            {
+                string n = id;
+                buttons[n].MouseUp += delegate(object o, MouseEventArgs e)
+                {
+                    if (e.Button != MouseButtons.Right || prof == null) return;
+                    ReadOptions(); if (!prof.Turbo.Remove(n)) prof.Turbo.Add(n);
+                    Show_(); hint.Text = "Press Save to apply.";
+                };
+            }
             Check(swapS, "Swap left and right sticks", 12, 326);
             Check(swapT, "Swap analog triggers", 228, 326);
             Check(invL, "Flip left stick up/down", 12, 352);
@@ -1286,11 +1507,11 @@ namespace PadBridge
             live.SetBounds(12, 450, 416, 20); Controls.Add(live);
             hint.SetBounds(12, 473, 416, 52); Controls.Add(hint);
 
-            Button save = new Button(); save.Text = "&Save"; save.SetBounds(248, 535, 85, 28);
+            Button save = new Button(); save.Text = "&Save"; save.SetBounds(248, 605, 85, 28);
             save.Click += delegate { SaveProfile(); };
-            Button def = new Button(); def.Text = "&Defaults"; def.SetBounds(12, 535, 85, 28);
+            Button def = new Button(); def.Text = "&Defaults"; def.SetBounds(12, 605, 85, 28);
             def.Click += delegate { if (prof != null) { prof = new Profile(); waiting = null; Show_(); hint.Text = "Defaults loaded. Press Save to keep them."; } };
-            Button close = new Button(); close.Text = "&Close"; close.SetBounds(343, 535, 85, 28);
+            Button close = new Button(); close.Text = "&Close"; close.SetBounds(343, 605, 85, 28);
             close.Click += delegate { Close(); };
             Controls.Add(save); Controls.Add(def); Controls.Add(close);
 
@@ -1327,18 +1548,19 @@ namespace PadBridge
             if (pads.SelectedIndex < 0) return;
             Worker w = list[pads.SelectedIndex];
             vid = w.vid; pid = w.pid; waiting = null; stickStep = 0; EndCalibrate();
-            prof = Config.For(vid, pid);
+            prof = Config.For(vid, pid, Exe);
             hint.Text = "Click a bind, then press the input on your controller. Games get no input while this window is open.";
             Show_();
         }
 
         void Show_()
         {
-            foreach (string n in Names)
+            foreach (string n in buttons.Keys)
             {
                 buttons[n].Enabled = prof != null;
-                buttons[n].Text = waiting == n ? "Press..." : prof == null ? "" : Src.Label(prof.Btn[n]);
+                buttons[n].Text = waiting == n ? "Press..." : prof == null ? "" : Src.Label(prof.Btn[n]) + (prof.Turbo.Contains(n) ? " (turbo)" : "");
             }
+            if (prof != null) foreach (string n in acts.Keys) acts[n].SelectedItem = prof.Act[n];
             view.Prof = prof; view.Waiting = waiting; view.Invalidate();
             if (prof == null) return;
             swapS.Checked = prof.SwapSticks; swapT.Checked = prof.SwapTriggers;
@@ -1378,7 +1600,7 @@ namespace PadBridge
             ReadOptions();
             int old = prof.Btn[waiting];
             // if another output already uses this input, the two trade places
-            if (src != 0) foreach (string n in Names) if (n != waiting && prof.Btn[n] == src) prof.Btn[n] = old;
+            if (src != 0) foreach (string n in new List<string>(prof.Btn.Keys)) if (n != waiting && prof.Btn[n] == src) prof.Btn[n] = old;
             prof.Btn[waiting] = src; waiting = null;
             hint.Text = "Press Save to apply.";
             Show_();
@@ -1519,7 +1741,7 @@ namespace PadBridge
             ReadOptions();
             try
             {
-                Config.Save(vid.ToString("x4") + ":" + pid.ToString("x4"), prof);
+                Config.Save(vid.ToString("x4") + ":" + pid.ToString("x4") + (Exe.Length > 0 ? "@" + Exe : ""), prof);
                 foreach (Worker w in bridge.Pads()) w.Reload = true;
                 hint.Text = "Saved. Close this window to play.";
             }

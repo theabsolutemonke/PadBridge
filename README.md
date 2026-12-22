@@ -19,6 +19,15 @@ Double-click the tray icon. The controller diagram shows where every button is b
 - Still short of full speed? Lower **Full tilt at %**.
 - If a stick is wrong or dead, use **Set left stick** or **Set right stick**.
 
+## 2.5 features
+- **Game profiles:** start the game, open Edit binds, pick it under **Settings for**, then Save.
+- **Back buttons:** bind each one and choose what it presses (only works if Windows sees the button).
+- **Turbo:** right-click a bind.
+- **Update notice:** PadBridge asks GitHub for the latest version when it starts.
+
+## Rumble
+Game vibration works on the Switch 2 Pro Controller over USB only, and is experimental. Choose **Test rumble** in the tray menu to check it. The packet format follows SDL's Switch 2 driver (zlib license).
+
 ## Build it yourself
 Run `build.bat`. It uses the C# compiler included with .NET Framework 4.
 
