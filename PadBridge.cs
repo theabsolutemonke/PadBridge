@@ -573,14 +573,71 @@ namespace PadBridge
             foreach (KeyValuePair<int, double[]> c in p.Cal)
                 cal.Add(AxisName(c.Key) + ":" + c.Value[0].ToString("0.####", CultureInfo.InvariantCulture) + ":" +
                     c.Value[1].ToString("0.####", CultureInfo.InvariantCulture) + ":" + c.Value[2].ToString("0.####", CultureInfo.InvariantCulture));
-            if (cal.Count > 0) add.Add("calibration=" + string.Join("|", cal.ToArray()));
+            int game = key.IndexOf('@');
+            if (cal.Count > 0 && game < 0) add.Add("calibration=" + string.Join("|", cal.ToArray()));
             add.Add("swapsticks=" + (p.SwapSticks ? "1" : "0"));
             add.Add("swaptriggers=" + (p.SwapTriggers ? "1" : "0"));
             outp.InsertRange(at, add);
             File.WriteAllLines(IniPath, outp.ToArray());
+            if (game >= 0 && cal.Count > 0) SetLine(key.Substring(0, game), "calibration", string.Join("|", cal.ToArray()));
+            Changed = true;
         }
 
+        // replaces one setting in one section
+        static void SetLine(string section, string name, string value)
+        {
+            List<string> outp = new List<string>();
+            bool inside = false; int at = -1;
+            foreach (string raw in File.ReadAllLines(IniPath))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("["))
+                {
+                    inside = line.StartsWith("[" + section + "]", StringComparison.OrdinalIgnoreCase);
+                    outp.Add(raw);
+                    if (inside) at = outp.Count;
+                    continue;
+                }
+                if (inside && line.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase)) continue;
+                outp.Add(raw);
+            }
+            if (at < 0) { outp.Add(""); outp.Add("[" + section + "]"); at = outp.Count; }
+            outp.Insert(at, name + "=" + value);
+            File.WriteAllLines(IniPath, outp.ToArray());
+        }
+
+        public static volatile bool Changed;        // saved since the game watcher last looked
+
         public static volatile string Game = "";    // foreground game that has its own profile
+
+        // removes a game's profile for every controller
+        public static void Delete(string exe)
+        {
+            List<string> outp = new List<string>();
+            bool skip = false;
+            foreach (string raw in File.ReadAllLines(IniPath))
+            {
+                int sc = raw.IndexOf(';');
+                string line = (sc >= 0 ? raw.Substring(0, sc) : raw).Trim();
+                if (line.StartsWith("[") && line.EndsWith("]"))
+                    skip = line.Substring(0, line.Length - 1).EndsWith("@" + exe, StringComparison.OrdinalIgnoreCase);
+                if (!skip) outp.Add(raw);
+            }
+            File.WriteAllLines(IniPath, outp.ToArray());
+            Changed = true;
+        }
+
+        // every game that already has a saved profile
+        public static List<string> Games()
+        {
+            List<string> list = new List<string>();
+            foreach (string k in Load().Keys)
+            {
+                int at = k.IndexOf('@');
+                if (at >= 0 && !list.Contains(k.Substring(at + 1))) list.Add(k.Substring(at + 1));
+            }
+            return list;
+        }
 
         public static bool HasGame(string exe)
         {
@@ -598,7 +655,7 @@ namespace PadBridge
             if (sec.TryGetValue("default", out d)) Apply(p, d);
             string key = vid.ToString("x4") + ":" + pid.ToString("x4");
             if (sec.TryGetValue(key, out d)) Apply(p, d);
-            if (exe.Length > 0 && sec.TryGetValue(key + "@" + exe, out d)) Apply(p, d);
+            if (exe.Length > 0 && sec.TryGetValue(key + "@" + exe, out d)) { d.Remove("calibration"); Apply(p, d); }
             return p;
         }
     }
@@ -930,6 +987,7 @@ namespace PadBridge
             lock (workers) { foreach (Worker w in workers.Values) w.Stop(); workers.Clear(); }
             if (hidhide) foreach (string id in hidden) HidHide.Unhide(id);
             hidden.Clear();
+            if (hidhide) Remember();
         }
 
         public List<Worker> Pads()
@@ -937,15 +995,40 @@ namespace PadBridge
             lock (workers) { return new List<Worker>(workers.Values); }
         }
 
-        public void Reset()
+        volatile bool resetWanted;
+        public void Reset() { resetWanted = true; }
+
+        // runs on the scan thread, so it can't collide with a scan in progress
+        void DoReset()
         {
+            resetWanted = false;
             lock (workers) { foreach (Worker w in workers.Values) w.Stop(); workers.Clear(); }
             ignored.Clear(); cooldown.Clear();
+        }
+
+        static readonly string HiddenFile = Path.Combine(Log.Dir, "hidden.txt");
+
+        void Remember()
+        {
+            try { File.WriteAllLines(HiddenFile, hidden.ToArray()); } catch (Exception e) { Log.W("hidden list: " + e.Message); }
+        }
+
+        // unhide anything a force-closed run left behind
+        void Restore()
+        {
+            try
+            {
+                if (!File.Exists(HiddenFile)) return;
+                foreach (string id in File.ReadAllLines(HiddenFile)) HidHide.Unhide(id);
+                File.Delete(HiddenFile);
+            }
+            catch (Exception e) { Log.W("restore: " + e.Message); }
         }
 
         void Loop()
         {
             hidhide = HidHide.Init();
+            if (hidhide) Restore();
             if (!hidhide)
             {
                 Log.W("HidHide not found");
@@ -953,7 +1036,7 @@ namespace PadBridge
             }
             while (run)
             {
-                try { Scan(); } catch (Exception e) { Log.W("scan: " + e); }
+                try { if (resetWanted) DoReset(); Scan(); } catch (Exception e) { Log.W("scan: " + e); }
                 for (int i = 0; i < 20 && run; i++) Thread.Sleep(100);
             }
         }
@@ -983,7 +1066,7 @@ namespace PadBridge
                         w.Stop(); workers.Remove(k);
                         if (w.Failed)
                         {
-                            HidHide.Unhide(w.Instance); hidden.Remove(w.Instance);
+                            HidHide.Unhide(w.Instance); hidden.Remove(w.Instance); Remember();
                             cooldown[k] = DateTime.Now.AddSeconds(30);
                         }
                     }
@@ -1009,6 +1092,7 @@ namespace PadBridge
                 {
                     HidHide.Hide(f.InstanceId);
                     if (!hidden.Contains(f.InstanceId)) hidden.Add(f.InstanceId);
+                    Remember();
                     Thread.Sleep(400);
                 }
                 Worker nw = new Worker(f.Path, f.InstanceId, vid, pid, Say);
@@ -1027,6 +1111,84 @@ namespace PadBridge
             lastStatus = s;
             Action<string> e = Status; if (e != null) e(s);
         }
+    }
+
+    // ------------------------------------------------------------------ light / dark look
+    static class Theme
+    {
+        static readonly string FilePath = Path.Combine(Log.Dir, "theme.txt");
+        public static bool Dark;
+        public static Color Window { get { return Dark ? Color.FromArgb(18, 22, 29) : Color.FromArgb(244, 246, 249); } }
+        public static Color Surface { get { return Dark ? Color.FromArgb(36, 43, 55) : Color.White; } }
+        public static Color Ink { get { return Dark ? Color.FromArgb(232, 236, 242) : Color.FromArgb(28, 33, 41); } }
+        public static Color Edge { get { return Dark ? Color.FromArgb(66, 77, 96) : Color.FromArgb(200, 207, 218); } }
+        public static readonly Color Accent = Color.FromArgb(46, 160, 80);
+
+        // saved choice, otherwise follow Windows
+        public static void Load()
+        {
+            try
+            {
+                if (File.Exists(FilePath)) { Dark = File.ReadAllText(FilePath).Trim() == "dark"; return; }
+                object v = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1);
+                Dark = v is int && (int)v == 0;
+            }
+            catch { }
+        }
+
+        public static void Set(bool dark)
+        {
+            Dark = dark;
+            try { File.WriteAllText(FilePath, dark ? "dark" : "light"); } catch { }
+        }
+
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
+
+        public static void Apply(Form f)
+        {
+            f.BackColor = Window; f.ForeColor = Ink;
+            Paint(f);
+            try { int on = Dark ? 1 : 0; DwmSetWindowAttribute(f.Handle, 20, ref on, 4); } catch { }   // title bar
+        }
+
+        static void Paint(Control parent)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                Button b = c as Button;
+                if (b != null)
+                {
+                    b.FlatStyle = FlatStyle.Flat; b.BackColor = Surface; b.ForeColor = Ink;
+                    b.FlatAppearance.BorderColor = Edge; b.Cursor = Cursors.Hand;
+                }
+                ComboBox box = c as ComboBox;
+                if (box != null) { box.FlatStyle = FlatStyle.Flat; box.BackColor = Surface; box.ForeColor = Ink; }
+                if (c is NumericUpDown) { c.BackColor = Surface; c.ForeColor = Ink; }
+                if (c is Panel) Paint(c);
+            }
+        }
+    }
+
+    class MenuColors : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground { get { return Theme.Surface; } }
+        public override Color ImageMarginGradientBegin { get { return Theme.Surface; } }
+        public override Color ImageMarginGradientMiddle { get { return Theme.Surface; } }
+        public override Color ImageMarginGradientEnd { get { return Theme.Surface; } }
+        public override Color MenuItemSelected { get { return Theme.Edge; } }
+        public override Color MenuItemBorder { get { return Theme.Edge; } }
+        public override Color MenuBorder { get { return Theme.Edge; } }
+        public override Color SeparatorDark { get { return Theme.Edge; } }
+        public override Color SeparatorLight { get { return Theme.Surface; } }
+        public override Color CheckBackground { get { return Theme.Accent; } }
+        public override Color CheckSelectedBackground { get { return Theme.Accent; } }
+    }
+
+    class MenuLook : ToolStripProfessionalRenderer
+    {
+        public MenuLook() : base(new MenuColors()) { }
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) { e.TextColor = e.Item.Enabled ? Theme.Ink : Color.Gray; base.OnRenderItemText(e); }
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) { e.ArrowColor = Theme.Ink; base.OnRenderArrow(e); }
     }
 
     // ------------------------------------------------------------------ tray UI
@@ -1073,6 +1235,23 @@ namespace PadBridge
             m.Items.Add("Setup check...", null, delegate { new SetupForm().ShowDialog(); });
             m.Items.Add(new ToolStripSeparator()); m.Items.Add(exit);
 
+            ToolStripMenuItem advanced = new ToolStripMenuItem("Advanced");
+            List<ToolStripItem> extra = new List<ToolStripItem>();
+            foreach (ToolStripItem it in m.Items)
+                if (it == reconnect || it == cfg || it == log || it.Text == "Test rumble" || it.Text == "Setup check...") extra.Add(it);
+            advanced.DropDownItems.AddRange(extra.ToArray());
+            ToolStripMenuItem darkItem = new ToolStripMenuItem("Dark mode");
+            darkItem.Checked = Theme.Dark;
+            darkItem.Click += delegate
+            {
+                Theme.Set(!Theme.Dark); darkItem.Checked = Theme.Dark;
+                if (form != null && !form.IsDisposed) { form.Close(); ShowBinds(); }
+            };
+            int at = m.Items.IndexOf(help);
+            m.Items.Insert(at, darkItem); m.Items.Insert(at + 1, advanced);
+            MenuLook look = new MenuLook();
+            m.Renderer = look; advanced.DropDown.Renderer = look; help.DropDown.Renderer = look;
+
             ni.Icon = MakeIcon(); ni.Text = "PadBridge"; ni.ContextMenuStrip = m; ni.Visible = true;
 
             // first run: register a logon task (elevated, no UAC prompt at login)
@@ -1097,7 +1276,7 @@ namespace PadBridge
             Application.ApplicationExit += delegate { bridge.Stop(); };
         }
 
-        const string Version = "2.5";
+        const string Version = "3.0";
         string lastExe = "";
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -1108,6 +1287,7 @@ namespace PadBridge
             try
             {
                 uint id; GetWindowThreadProcessId(GetForegroundWindow(), out id);
+                if (Config.Changed) { Config.Changed = false; lastExe = ""; }
                 if (id == 0 || id == Process.GetCurrentProcess().Id) return;
                 string exe = Process.GetProcessById((int)id).ProcessName.ToLower();
                 if (exe == lastExe) return;
@@ -1160,9 +1340,6 @@ namespace PadBridge
         }
 
         static void Open(string url) { try { Process.Start(url); } catch { } }
-
-        // tell new users what is missing and take them to the download
-
 
         // ---- autostart via an elevated Task Scheduler logon task (no 72h kill, no UAC prompt)
         static int Schtasks(string args)
@@ -1390,6 +1567,7 @@ namespace PadBridge
             Button again = new Button(); again.Text = "Check again"; again.SetBounds(206, 106, 100, 28); again.Click += delegate { Fill(); };
             Button ok = new Button(); ok.Text = "Continue"; ok.SetBounds(312, 106, 94, 28); ok.Click += delegate { Close(); };
             Controls.Add(again); Controls.Add(ok);
+            Theme.Apply(this);
         }
 
         void Row(int y, string name, bool found, string url)
@@ -1438,9 +1616,15 @@ namespace PadBridge
             games.DropDownStyle = ComboBoxStyle.DropDownList; games.SetBounds(530, 12, 260, 24);
             Label gl = new Label(); gl.Text = "Settings for:"; gl.SetBounds(444, 15, 84, 20); Controls.Add(gl); Controls.Add(games);
             games.Items.Add("All games");
-            foreach (Process pr in Process.GetProcesses())
-                try { if (pr.MainWindowHandle != IntPtr.Zero && pr.Id != Process.GetCurrentProcess().Id && !games.Items.Contains(pr.ProcessName.ToLower())) games.Items.Add(pr.ProcessName.ToLower()); } catch { }
+            foreach (string g in Config.Games()) if (!games.Items.Contains(g)) games.Items.Add(g);
             games.SelectedIndex = 0;
+            Button browse = new Button(); browse.Text = "Browse..."; browse.SetBounds(798, 11, 90, 26);
+            browse.Click += delegate { BrowseGame(); };
+            Controls.Add(browse);
+            Button remove = new Button(); remove.Text = "Delete profile"; remove.SetBounds(896, 11, 110, 26); remove.Enabled = false;
+            games.SelectedIndexChanged += delegate { remove.Enabled = games.SelectedIndex > 0; };
+            remove.Click += delegate { DeleteGame(); };
+            Controls.Add(remove);
             games.SelectedIndexChanged += delegate { LoadPad(); };
             foreach (string id in new string[] { "P1", "P2" })
             {
@@ -1525,8 +1709,80 @@ namespace PadBridge
             };
             timer.Interval = 30; timer.Tick += delegate { Tick(); }; timer.Start();
             FormClosed += delegate { timer.Dispose(); Worker.Editing = false; };
+            Arrange(save, def, close);
             Worker.Editing = true;
             RefreshPads();
+            Theme.Apply(this);
+            ShowTab(0);
+        }
+
+        readonly Panel[] pages = { new Panel(), new Panel() };
+        readonly Button[] tabs = { new Button(), new Button() };
+
+        // sort the left column into two tabs and tighten the window
+        void Arrange(Button save, Button def, Button close)
+        {
+            List<Control> all = new List<Control>();
+            foreach (Control c in Controls) all.Add(c);
+            foreach (Control c in all)
+            {
+                if (c.Text.StartsWith("Right-click")) { c.Location = new Point(0, 352); pages[0].Controls.Add(c); }
+                else if (c == hint) c.Location = new Point(12, 468);
+                else if (c == save || c == def || c == close) c.Top = 524;
+                else if (c.Left >= 440 || c.Top < 40) continue;
+                else if (c.Top >= 525) { c.Location = new Point(c.Left - 12, c.Top - 246); pages[0].Controls.Add(c); }
+                else if (c.Top < 320) { c.Location = new Point(c.Left - 12, c.Top - 48); pages[0].Controls.Add(c); }
+                else { c.Location = new Point(c.Left - 12, c.Top - 326); pages[1].Controls.Add(c); }
+            }
+            for (int i = 0; i < 2; i++)
+            {
+                int n = i;
+                pages[i].SetBounds(12, 86, 420, 376); Controls.Add(pages[i]);
+                tabs[i].Text = i == 0 ? "Buttons" : "Sticks"; tabs[i].SetBounds(12 + i * 210, 46, 206, 32);
+                tabs[i].Click += delegate { ShowTab(n); }; Controls.Add(tabs[i]);
+            }
+            ClientSize = new Size(1176, 564);
+        }
+
+        void ShowTab(int n)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                pages[i].Visible = i == n;
+                tabs[i].BackColor = i == n ? Theme.Accent : Theme.Surface;
+                tabs[i].ForeColor = i == n ? Color.White : Theme.Ink;
+            }
+        }
+
+        void DeleteGame()
+        {
+            string exe = Exe;
+            if (exe.Length == 0) return;
+            if (MessageBox.Show(this, "Delete the profile for " + exe + "?", "PadBridge", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            try
+            {
+                Config.Delete(exe);
+                games.Items.Remove(exe);
+                games.SelectedIndex = 0;
+                foreach (Worker w in bridge.Pads()) w.Reload = true;
+                hint.Text = "Deleted the profile for " + exe + ".";
+            }
+            catch (Exception e) { hint.Text = "Could not delete: " + e.Message; }
+        }
+
+        void BrowseGame()
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "Choose the game's .exe";
+                d.Filter = "Programs (*.exe)|*.exe";
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                string exe = Path.GetFileNameWithoutExtension(d.FileName).ToLower();
+                if (exe.IndexOf(';') >= 0) { hint.Text = "PadBridge can't use a file name with ; in it."; return; }
+                if (!games.Items.Contains(exe)) games.Items.Add(exe);
+                games.SelectedItem = exe;
+                if (prof != null) hint.Text = "Settings for " + exe + ". Change what you like, then press Save.";
+            }
         }
 
         void Check(CheckBox c, string text, int x, int y)
@@ -1760,6 +2016,7 @@ namespace PadBridge
                 if (!created) return;
                 Log.Init();
                 Log.W("PadBridge starting");
+                Theme.Load();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new TrayApp());
